@@ -1,0 +1,15 @@
+{
+  "source_file": "./example.xlsx",
+  "source_sheet": "本地工作表",
+  "file_id": "SAMPLE_FILE_ID",
+  "sheet_id": "TAB123",
+  "target_sheet": "在线工作表",
+  "header_row": 1,
+  "columns": 5,
+  "max_rows": 5000,
+  "debounce_seconds": 3,
+  "font_map": {
+    "楷体": "华文楷体",
+    "KaiTi": "华文楷体"
+  }
+}
