@@ -6,6 +6,7 @@
   "target_sheet": "在线工作表",
   "header_row": 1,
   "columns": 5,
+  "row_fill_columns": 26,
   "max_rows": 5000,
   "debounce_seconds": 3,
   "font_map": {

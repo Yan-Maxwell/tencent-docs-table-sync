@@ -10,7 +10,9 @@ import uuid
 import zipfile
 from pathlib import Path
 from mcp_wire import ProbeError
-from xlsx_model import Model, content, digest, label, rectangle, serialize_cells, style_rectangles
+from xlsx_model import Model, content, digest, fill_changes, label, rectangle, serialize_cells, style_rectangles
+
+THIN_BLACK_BORDER = [(side, "thin", ("rgb", "000000")) for side in ("bottom", "left", "right", "top")]
 
 def timestamp():
     return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y%m%d-%H%M%S")
@@ -34,6 +36,7 @@ class Engine:
         self.call_count = 0
         self.sheet = None
         self.last_plan = None
+        self.online_row_fills = {}
 
     def call(self, name, args=None):
         args = dict(args or {})
@@ -126,14 +129,17 @@ class Engine:
         from native_verify import verify
         self.progress(stage="native_verification", message="正在导出并核对原生 Excel 格式")
         before = self.backup
+        columns = min(model.fill_columns, int(self.sheet.get("col_count") or model.columns))
+        verification_config = dict(self.config, row_fill_columns=columns)
         exported = self.export_backup(model, checked)
-        report = verify(model, exported, before, self.config)
+        report = verify(model, exported, before, verification_config)
         other_errors = any(report[name] for name in
-                           ("text_mismatches", "rich_mismatches", "style_mismatches", "row_height_mismatches"))
+                           ("text_mismatches", "rich_mismatches", "style_mismatches",
+                            "row_height_mismatches", "right_fill_mismatches", "right_border_edge_mismatches"))
         if report["border_mismatches"] and not other_errors:
             self.restore_borders(report)
             exported = self.export_backup(model, checked)
-            report = verify(model, exported, before, self.config)
+            report = verify(model, exported, before, verification_config)
         atomic_json(self.root / "native_verification.json", report)
         if not report["passed"]:
             raise ProbeError("导出格式核对未通过，请查看 native_verification.json；自动同步已暂停。")
@@ -146,37 +152,94 @@ class Engine:
             raise ProbeError("精细格式操作未通过：" + str(result.get("error") or log))
         return result
 
+    def sheet_selector(self):
+        sheet_name = json.dumps(self.config["target_sheet"], ensure_ascii=False)
+        sheet_id = json.dumps(self.config["sheet_id"])
+        return (f"const sh=SpreadsheetApp.getActiveSpreadsheet().getSheetByName({sheet_name});"
+                f'if(!sh || String(sh.sheetId)!=={sheet_id})throw new Error("Sheet identity mismatch");')
+
+    @staticmethod
+    def range_expression(rect):
+        start = label((rect["start_row"], rect["start_col"]))
+        end = label((rect["end_row"], rect["end_col"]))
+        return f'sh.getRange("{start}:{end}")'
+
+    @staticmethod
+    def thin_border_call(range_expression):
+        return range_expression + '.setBorder(true,true,true,true,true,true,"#000000",SpreadsheetApp.BorderStyle.SOLID);'
+
+    def restore_thin_borders(self, cells):
+        rectangles = style_rectangles({key: {} for key in cells})
+        for first in range(0, len(rectangles), 40):
+            script = self.sheet_selector()
+            script += "".join(self.thin_border_call(self.range_expression(rect))
+                              for rect in rectangles[first:first+40])
+            self.operation(script + 'console.log("TABLE_SYNC_BORDER_OK");', "TABLE_SYNC_BORDER_OK")
+
     def apply_wrap(self, model):
         # set_cell_style 会重设整格字体和填色；这个专用接口只写换行属性。
         matrix = [[bool(model.styles[(r, c)]["wrap_text"]) for c in range(model.columns)]
                   for r in range(model.rows)]
-        script = 'const sh=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(' + json.dumps(self.config["target_sheet"], ensure_ascii=False) + ');'
-        script += 'if(!sh || String(sh.sheetId)!==' + json.dumps(self.config["sheet_id"]) + ')throw new Error("Sheet identity mismatch");'
+        script = self.sheet_selector()
         script += 'sh.getRange("A1:' + label((model.rows-1, model.columns-1)) + '").setWrapTexts(' + json.dumps(matrix) + ');console.log("TABLE_SYNC_WRAP_OK");'
         self.progress(stage="wrap", message="精确设置换行，保留填色及富文本")
         self.operation(script, "TABLE_SYNC_WRAP_OK")
+
+    def plan_row_fills(self, model):
+        from native_verify import borders
+
+        columns = min(model.fill_columns, int(self.sheet.get("col_count") or model.columns))
+        rows = max(model.rows, self.extent)
+        expected = {key: color for key, color in model.row_fills.items()
+                    if key[0] < model.rows and key[1] < columns}
+        changes = fill_changes(self.online_row_fills, expected, rows, columns)
+        if not changes:
+            return changes, []
+        original_borders = borders(self.backup, rows, columns, self.config["target_sheet"])
+        styles = {}
+        for key, color in changes.items():
+            sides = original_borders[key]
+            if sides and sides != THIN_BLACK_BORDER:
+                raise ProbeError("右侧填色涉及尚不支持自动保留的边框：" + label(key))
+            styles[key] = {"color": "#" + color, "thin_border": bool(sides)}
+        return changes, style_rectangles(styles)
+
+    def apply_row_fills(self, changes, rectangles):
+        """Copy only the backgrounds in the columns after the table data."""
+        if not changes:
+            return 0
+        self.progress(stage="right_fills", message="同步表格右侧行底色", row_fill_cells=len(changes))
+        for first in range(0, len(rectangles), 40):
+            script = self.sheet_selector()
+            for rect in rectangles[first:first+40]:
+                target = self.range_expression(rect)
+                script += f'{target}.setBackground("{rect["color"]}");'
+                if rect["thin_border"]:
+                    # The online fill API materializes cells, which can
+                    # drop borders inherited from the row or column style.
+                    script += self.thin_border_call(target)
+            self.operation(script + 'console.log("TABLE_SYNC_ROW_FILLS_OK");', "TABLE_SYNC_ROW_FILLS_OK")
+        # Keep the part of the initial online snapshot outside the rows
+        # just synced, in case a later save expands into those rows.
+        for key, color in changes.items():
+            if color == "FFFFFF":
+                self.online_row_fills.pop(key, None)
+            else:
+                self.online_row_fills[key] = color
+        return len(changes)
 
     def restore_borders(self, report):
         from native_verify import borders
         from xlsx_model import coordinate
         expected = borders(self.backup, self.model.rows, self.config["columns"], self.config["target_sheet"])
-        thin = sorted((side, "thin", ("rgb", "000000")) for side in ("top", "bottom", "left", "right"))
-        repairs = {}
+        repairs = []
         for ref in report["border_mismatches"]:
             key = coordinate(ref)
-            if expected.get(key) != thin:
+            if expected.get(key) != THIN_BLACK_BORDER:
                 raise ProbeError("边框类型需要另行核对，未自动改写：" + ref)
-            repairs[key] = {}
-        rectangles = style_rectangles(repairs)
-        script = 'const sh=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(' + json.dumps(self.config["target_sheet"], ensure_ascii=False) + ');'
-        script += 'if(!sh || String(sh.sheetId)!==' + json.dumps(self.config["sheet_id"]) + ')throw new Error("Sheet identity mismatch");'
-        for rect in rectangles:
-            first = label((rect["start_row"], rect["start_col"]))
-            last = label((rect["end_row"], rect["end_col"]))
-            script += 'sh.getRange(' + json.dumps(first + ':' + last) + ').setBorder(true,true,true,true,true,true,"#000000",SpreadsheetApp.BorderStyle.SOLID);'
-        script += 'console.log("TABLE_SYNC_BORDER_OK");'
+            repairs.append(key)
         self.progress(stage="borders", message="恢复原在线表的空白格边框", border_cells=len(repairs))
-        self.operation(script, "TABLE_SYNC_BORDER_OK")
+        self.restore_thin_borders(repairs)
 
     def differences(self, model, remote, rows):
         changes = []
@@ -201,6 +264,9 @@ class Engine:
         if last_value_row and headers != model.headers:
             raise ProbeError("在线表头与本地表格不一致，未写入。")
         self.backup = self.export_backup(model, remote)
+        if model.fill_columns > model.columns:
+            online_config = dict(self.config, source_sheet=self.config["target_sheet"], font_map={})
+            self.online_row_fills = Model(self.backup, online_config, validate_header=False).row_fills
         self.model, self.remote = model, remote
         plan = {"source_file": str(model.path), "document_url": self.config["document_url"],
                 "sheet_id": self.config["sheet_id"], "range": model.range_address,
@@ -227,6 +293,7 @@ class Engine:
                      if content(current.get(k)) != content(self.remote.get(k))]
         if conflicts:
             raise ProbeError("线上文字在核对后被修改，已停止：" + ", ".join(sorted(conflicts)[:30]))
+        fill_changeset, fill_rectangles = self.plan_row_fills(model)
         grid_cols = int(self.sheet.get("col_count") or self.config["columns"])
         merged = self.call("sheet.get_merged_cells", {"start_row": 0, "end_row": min(extent, int(self.sheet.get("row_count") or extent)) - 1,
                            "start_col": 0, "end_col": min(self.config["columns"], grid_cols) - 1}).get("merged_cells", [])
@@ -291,6 +358,7 @@ class Engine:
             self.call("sheet.set_freeze", model.freeze)
         if keys or changed_styles:
             self.apply_wrap(model)
+        row_fill_cells = self.apply_row_fills(fill_changeset, fill_rectangles)
         self.info()
         checked = self.read(extent)
         mismatches = self.differences(model, checked, extent)
@@ -304,6 +372,7 @@ class Engine:
         self.model, self.remote, self.extent = model, checked, model.rows
         result = {"range": model.range_address, "records": model.records,
                   "text_verified": True, "values_submitted": len(values), "cleared_cells": len(blanks),
+                  "row_fill_cells": row_fill_cells,
                   "rich_format_readback_available": False, "source_sha256": model.sha256,
                   "warnings": warnings, "backup": self.backup, "native_verification_passed": native["passed"] if native else None}
         atomic_json(self.root / "last_sync.json", result)

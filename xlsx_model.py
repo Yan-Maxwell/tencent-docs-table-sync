@@ -123,6 +123,11 @@ def source_signature(info):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
+def fill_changes(before, after, rows, columns):
+    return {key: after.get(key, "FFFFFF") for key in before.keys() | after.keys()
+            if key[0] < rows and key[1] < columns and before.get(key) != after.get(key)}
+
+
 def worksheet_part(archive, sheet_name):
     workbook = ET.fromstring(archive.read("xl/workbook.xml"))
     matches = [sheet for sheet in workbook.find(S + "sheets") if sheet.get("name") == sheet_name]
@@ -147,6 +152,8 @@ class Model:
         self.sha256 = hashlib.sha256(raw).hexdigest()
         self.source_signature = signature
         self.columns = config["columns"]
+        self.fill_columns = config.get("row_fill_columns", self.columns)
+        self.row_fills = {}
         self.header_row = config["header_row"]
         self.sheet_name = config["source_sheet"]
         self.font_map = config.get("font_map", {})
@@ -173,9 +180,9 @@ class Model:
             col_styles = {}
             self.column_widths = {}
             for col in root.findall("s:cols/s:col", NS):
-                for c in range(max(0, int(col.get("min")) - 1), min(self.columns, int(col.get("max")))):
+                for c in range(max(0, int(col.get("min")) - 1), min(self.fill_columns, int(col.get("max")))):
                     col_styles[c] = int(col.get("style", "0"))
-                    if col.get("width") is not None:
+                    if c < self.columns and col.get("width") is not None:
                         self.column_widths[c] = float(col.get("width"))
             row_styles = {}
             self.row_heights = {}
@@ -189,9 +196,11 @@ class Model:
                 self.row_heights[r] = float(row.get("ht", default_height))
                 for cell in row.findall(S + "c"):
                     key = coordinate(cell.get("r"))
-                    if key[1] >= self.columns:
+                    if key[1] >= self.fill_columns:
                         continue
                     nodes[key] = cell
+                    if key[1] >= self.columns:
+                        continue
                     v = cell.find(S + "v")
                     inline = cell.find(S + "is")
                     has = cell.find(S + "f") is not None or (v is not None and v.text is not None) or inline is not None
@@ -214,19 +223,46 @@ class Model:
             if pane is not None and pane.get("state") in ("frozen", "frozenSplit"):
                 self.freeze = {"row_count": int(float(pane.get("ySplit", "0"))), "col_count": int(float(pane.get("xSplit", "0")))}
             self.cells, self.styles, border_map = {}, {}, {}
+            backgrounds = {}
+
+            def style_index(r, c):
+                cell = nodes.get((r, c))
+                if cell is not None and cell.get("s") is not None:
+                    return int(cell.get("s"))
+                return row_styles.get(r, col_styles.get(c, 0))
+
+            def background(index):
+                if index not in backgrounds:
+                    xf = xfs[index]
+                    pattern = fills[int(xf.get("fillId", "0"))].find(S + "patternFill")
+                    color = "FFFFFFFF"
+                    if pattern is not None and pattern.get("patternType") == "solid":
+                        color = self.color(pattern.find(S + "fgColor"))
+                    backgrounds[index] = color
+                return backgrounds[index]
+
+            if self.fill_columns > self.columns:
+                # Include explicit formatting after the last value row so
+                # an online snapshot can identify stale right-hand colors.
+                stored_rows = max((row for row, _ in nodes), default=-1) + 1
+                formatted_rows = max(row_styles, default=-1) + 1
+                limit = min(self.config["max_rows"], max(self.rows, stored_rows, formatted_rows))
+                for r in range(limit):
+                    for c in range(self.columns, self.fill_columns):
+                        color = background(style_index(r, c))[-6:]
+                        if color != "FFFFFF":
+                            self.row_fills[(r, c)] = color
             cache = {}
             for r in range(self.rows):
                 for c in range(self.columns):
                     key = (r, c)
                     cell = nodes.get(key)
-                    index = int(cell.get("s")) if cell is not None and cell.get("s") is not None else row_styles.get(r, col_styles.get(c, 0))
+                    index = style_index(r, c)
                     xf = xfs[index]
                     base = self.font(fonts[int(xf.get("fontId", "0"))])
                     if index not in cache:
-                        pattern = fills[int(xf.get("fillId", "0"))].find(S + "patternFill")
-                        bg = self.color(pattern.find(S + "fgColor")) if pattern is not None and pattern.get("patternType") == "solid" else "FFFFFFFF"
                         alignment = xf.find(S + "alignment")
-                        payload = {"bg_color": bg, "font_family": self.font_map.get(base["font_name"], base["font_name"]),
+                        payload = {"bg_color": background(index), "font_family": self.font_map.get(base["font_name"], base["font_name"]),
                                    "font_color": base["font_color"], "font_size": base["font_size"],
                                    "bold": base["bold"], "italic": base["italic"], "underline": base["underline"],
                                    "strike_through": base["strike_through"],
@@ -286,7 +322,8 @@ class Model:
                             if r >= self.header_row and content(value)[0] != "EMPTY"})
         self.style_plan = style_rectangles(self.styles)
         self.fingerprint = digest({"cells": serialize_cells(self.cells), "styles": self.style_plan,
-                                   "row_heights": self.row_heights, "merges": self.merges, "freeze": self.freeze})
+                                   "row_heights": self.row_heights, "merges": self.merges, "freeze": self.freeze,
+                                   "row_fills": sorted(self.row_fills.items())})
 
     @property
     def range_address(self):

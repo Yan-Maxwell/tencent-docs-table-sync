@@ -54,6 +54,9 @@ def load_config():
             raise ProbeError(f"{key} 应为 {minimum} 至 {maximum} 的整数。")
     if config["header_row"] > config["max_rows"]:
         raise ProbeError("header_row 超过 max_rows。")
+    fill_columns = config.setdefault("row_fill_columns", config["columns"])
+    if type(fill_columns) is not int or not config["columns"] <= fill_columns <= 26:
+        raise ProbeError("row_fill_columns 应为 columns 至 26 之间的整数。")
     source = Path(config["source_file"]).expanduser()
     if source.suffix.lower() != ".xlsx":
         raise ProbeError("source_file 应指向 .xlsx 文件。")
@@ -164,7 +167,8 @@ class Application:
                       "lock_managed": True,
                       "source_file": config["source_file"], "document_url": config["document_url"],
                       "sheet_id": config["sheet_id"], "managed_columns": config["columns"], "token_saved": token_mode == "saved",
-                      "sync_scope": {key: config[key] for key in ("source_sheet", "target_sheet", "header_row", "columns")},
+                      "sync_scope": {key: config[key] for key in
+                                     ("source_sheet", "target_sheet", "header_row", "columns", "row_fill_columns")},
                       "artificial_session_limit": False, "started_at": now(), "started_monotonic": time.monotonic(), "last_seen_at": time.time(),
                       "request_dir": str(self.requests), "response_dir": str(self.responses), "sync_count": 0}
         if previous.get("document_url") == config["document_url"]:

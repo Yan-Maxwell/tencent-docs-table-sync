@@ -1,22 +1,24 @@
 """表格同步引擎回归测试；不访问网络、不修改表格。"""
 import copy
 import json
+import re
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 from xml.sax.saxutils import quoteattr
-from engine import Engine, atomic_json
+from engine import Engine, THIN_BLACK_BORDER
 from mcp_wire import ProbeError
-from xlsx_model import Model, S, content, text, label
+from xlsx_model import Model, S, content, label, rectangle, text
 import sync_main
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
-CONFIG.update(source_sheet="本地清单", target_sheet="在线清单", header_row=2, batch_size=10)
+CONFIG.update(source_sheet="本地清单", target_sheet="在线清单", header_row=2, batch_size=10,
+              row_fill_columns=7)
 
 
-def workbook(path, sheet_name, blank=False):
+def workbook(path, sheet_name, blank=False, row_fills=True):
     rows = ['<row r="1"><c r="A1" t="inlineStr"><is><t>测试表格</t></is></c></row>']
     for row in range(2, 9):
         values = ["编号", "分类", "名称", "状态", "说明"] if row == 2 else [f"值{row}-{col}" for col in range(5)]
@@ -28,12 +30,16 @@ def workbook(path, sheet_name, blank=False):
                 inline = f"<t>{value}</t>"
             style = 1 if row == 3 else 2 if row == 4 else 0
             cells.append(f'<c r="{label((row - 1, col))}" s="{style}" t="inlineStr"><is>{inline}</is></c>')
-        rows.append(f'<row r="{row}" ht="{row + 14}">{"".join(cells)}</row>')
+        row_style = {3: ' s="4" customFormat="1"', 4: ' s="5" customFormat="1"'}.get(row, "") if row_fills else ""
+        if row == 4:
+            cells.append('<c r="G4" s="3"/>')
+        rows.append(f'<row r="{row}" ht="{row + 14}"{row_style}>{"".join(cells)}</row>')
     namespace = S[1:-1]
-    target = f'<worksheet xmlns="{namespace}"><sheetData/></worksheet>'
+    column_borders = '<cols><col min="6" max="26" style="3"/></cols>'
+    target = f'<worksheet xmlns="{namespace}">{column_borders}<sheetData/></worksheet>'
     if not blank:
         target = (f'<worksheet xmlns="{namespace}"><sheetViews><sheetView><pane ySplit="2" state="frozen"/>'
-                  '</sheetView></sheetViews><sheetData>' + "".join(rows) +
+                  '</sheetView></sheetViews>' + column_borders + '<sheetData>' + "".join(rows) +
                   '</sheetData><mergeCells><mergeCell ref="A1:E1"/></mergeCells></worksheet>')
     with ZipFile(path, "w") as archive:
         archive.writestr("xl/workbook.xml",
@@ -46,8 +52,10 @@ def workbook(path, sheet_name, blank=False):
                          <fonts><font><name val="等线"/><sz val="11"/></font></fonts>
                          <fills><fill/><fill><patternFill patternType="solid"><fgColor rgb="FFFF0000"/></patternFill></fill>
                          <fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/></patternFill></fill></fills>
-                         <borders><border/></borders>
-                         <cellXfs><xf/><xf fillId="1"/><xf fillId="2"><alignment wrapText="1"/></xf></cellXfs>
+                         <borders><border/><border><left style="thin"/><right style="thin"/>
+                         <top style="thin"/><bottom style="thin"/></border></borders>
+                         <cellXfs><xf/><xf fillId="1"/><xf fillId="2"><alignment wrapText="1"/></xf>
+                         <xf borderId="1"/><xf fillId="1" borderId="1"/><xf fillId="2" borderId="1"/></cellXfs>
                          </styleSheet>''')
         archive.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{namespace}"><sheetData/></worksheet>')
         archive.writestr("xl/worksheets/sheet2.xml", target)
@@ -57,6 +65,11 @@ class FakeClient:
         self.config = config
         self.cells = copy.deepcopy(model.cells)
         self.rows = model.rows
+        self.columns = model.fill_columns
+        self.row_fills = dict(model.row_fills)
+        from native_verify import borders
+        self.right_borders = {key: sides for key, sides in borders(model.path, model.rows + 1, self.columns, model.sheet_name).items()
+                              if key[1] >= model.columns and sides}
         self.merges = list(model.merges)
         self.styles = {}
         self.heights = {}
@@ -71,7 +84,7 @@ class FakeClient:
         if name == "sheet.get_sheet_info":
             used = max((k[0] + 1 for k, v in self.cells.items() if content(v)[0] != "EMPTY"), default=0)
             return {"sheets": [{"sheet_id": self.config["sheet_id"], "sheet_name": self.config["target_sheet"],
-                               "row_count": self.rows, "col_count": self.config["columns"],
+                               "row_count": self.rows, "col_count": self.columns,
                                "used_range": {"row_count": used}}]}
         assert args["sheet_id"] == self.config["sheet_id"]
         if name == "sheet.get_cell_data":
@@ -124,8 +137,27 @@ class FakeClient:
             if ".setWrapTexts(" in script:
                 assert "set_cell_style" not in script
                 return {"error":"", "log":"TABLE_SYNC_WRAP_OK"}
-            if ".setBorder(" in script:
-                return {"error":"", "log":"TABLE_SYNC_BORDER_OK"}
+            if ".setBackground(" in script or ".setBorder(" in script:
+                commands = re.findall(r'getRange\("([A-Z0-9:]+)"\)\.(setBackground|setBorder)\(([^)]*)\)', script)
+                assert commands
+                for address, method, arguments in commands:
+                    first_row, first_col, last_row, last_col = rectangle(address)
+                    assert self.config["columns"] <= first_col <= last_col < self.columns
+                    assert last_row < self.rows
+                    for row in range(first_row, last_row + 1):
+                        for col in range(first_col, last_col + 1):
+                            key = (row, col)
+                            if method == "setBorder":
+                                self.right_borders[key] = THIN_BLACK_BORDER
+                                continue
+                            self.right_borders.pop(key, None)
+                            color = arguments.strip('"').removeprefix("#")
+                            if color == "FFFFFF":
+                                self.row_fills.pop(key, None)
+                            else:
+                                self.row_fills[key] = color
+                marker = "TABLE_SYNC_ROW_FILLS_OK" if ".setBackground(" in script else "TABLE_SYNC_BORDER_OK"
+                return {"error":"", "log":marker}
             raise AssertionError(script)
         else:
             raise AssertionError(name)
@@ -137,7 +169,7 @@ class TestEngine(Engine):
     def export_backup(self, model, remote):
         self.client.backed_up = True
         path = self.root / "online_before.xlsx"
-        path.write_bytes(model.raw)
+        workbook(path, self.config["target_sheet"])
         return str(path)
 
 def same(model, client):
@@ -146,7 +178,7 @@ def same(model, client):
             assert content(value) == content(client.cells.get(key)), label(key)
 
 def run():
-    from native_verify import border_differences, verify
+    from native_verify import border_differences, compare_models, verify
     from token_keychain import account_for
     line = ("thin", ("rgb","000000"))
     both = {(0,0):[("right",)+line], (0,1):[("left",)+line]}
@@ -168,18 +200,34 @@ def run():
             assert config["source_file"] == str(source.resolve())
             config_file.write_text(json.dumps(dict(settings, file_id="NEW_FILE", sheet_id="NEW_TAB")))
             changed_target = sync_main.load_config()
+            legacy_settings = {key: value for key, value in settings.items() if key != "row_fill_columns"}
+            config_file.write_text(json.dumps(legacy_settings))
+            legacy_config = sync_main.load_config()
+            assert legacy_config["row_fill_columns"] == legacy_config["columns"]
         assert changed_target["document_url"] == "https://docs.qq.com/sheet/NEW_FILE?tab=NEW_TAB"
         assert account_for(config) != account_for(changed_target)
 
         model = Model(source, config)
         assert model.rows == 8 and model.records == 6 and model.nonempty == 36
+        assert model.row_fills == {(2, 5): "FF0000", (2, 6): "FF0000", (3, 5): "FFFF00"}
         client = FakeClient(model, config)
+        right_cell = {"row": 2, "col": 5, "value_type": "STRING", "string_value": "右侧备注"}
+        client.cells[(2, 5)] = dict(right_cell)
         engine = TestEngine(config, directory, client)
         plan = engine.prepare()
         assert client.writes == 0
         assert plan["content_difference_count"] == 0
+        assert engine.online_row_fills == model.row_fills
+        client.row_fills.pop((2, 5))
+        client.row_fills[(3, 6)] = "FF0000"
+        engine.online_row_fills = dict(client.row_fills)
+        original_right_borders = dict(client.right_borders)
         result = engine.apply(model, force=True)
         assert result["text_verified"] and result["values_submitted"] == model.nonempty
+        assert result["row_fill_cells"] == 2
+        assert client.row_fills == model.row_fills
+        assert client.right_borders == original_right_borders
+        assert client.cells[(2, 5)] == right_cell
         assert client.freeze == {"row_count":2,"col_count":0}
         assert len(client.heights) == model.rows
         assert all(abs(client.heights[r] - h) < 0.01 for r, h in model.row_heights.items())
@@ -215,15 +263,21 @@ def run():
         grown = copy.deepcopy(reordered)
         grown.rows = model.rows + 1
         grown.records += 1
+        grown.row_fills = {(row + (row >= 2), col): color for (row, col), color in model.row_fills.items()}
+        grown.row_fills[(model.rows, model.columns)] = "FF0000"
         for c in range(5):
             grown.cells[(model.rows,c)] = dict(model.cells[(model.rows - 1,c)], row=model.rows, col=c)
             grown.styles[(model.rows,c)] = copy.deepcopy(model.styles[(model.rows - 1,c)])
         grown.row_heights[model.rows] = 32.0
         engine.apply(grown)
         assert client.rows == grown.rows
+        assert client.row_fills == grown.row_fills
+        assert client.right_borders == original_right_borders
         same(grown,client)
         engine.apply(model)
         assert all(content(client.cells.get((model.rows,c)))[0] == "EMPTY" for c in range(5))
+        assert client.row_fills == model.row_fills
+        assert client.right_borders == original_right_borders
         same(model,client)
 
         client.cells[(2,2)] = {"row":2,"col":2,"value_type":"STRING","string_value":"线上其他人修改"}
@@ -263,8 +317,18 @@ def run():
         workbook(empty_backup, config["target_sheet"], blank=True)
         model_for_export = Model(source, dict(config, font_map={}))
         assert verify(model_for_export, exported, empty_backup, config)["passed"]
+        without_fills = root / "右侧旧底色.xlsx"
+        workbook(without_fills, config["target_sheet"], row_fills=False)
+        fill_report = verify(model_for_export, without_fills, empty_backup, config)
+        assert not fill_report["passed"]
+        assert {item["cell"] for item in fill_report["right_fill_mismatches"]} == {"F3", "G3", "F4"}
+        assert not fill_report["right_border_edge_mismatches"]
+        exported_model = Model(exported, dict(config, source_sheet=config["target_sheet"], font_map={}))
+        shared_border = compare_models(model_for_export, exported_model, exported_model,
+                                       border_before={(2, 4): [("right",) + line]}, border_after={})
+        assert shared_border["passed"]
         assert source.read_bytes() == before
-    print("离线验证通过：文件改名和路径变更、空白在线表切换、表头保护、备份、内容和格式、删除、冲突及写入失败。")
+    print("离线验证通过：备份、内容和格式、插行删行的右侧底色、边框保留、目标切换、表头保护、冲突及写入失败。")
 
 if __name__ == "__main__":
     run()

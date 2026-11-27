@@ -21,6 +21,7 @@ cp -n config.example.json config.json
 | `target_sheet` | 腾讯文档底部的目标工作表名称，可以与本地名称不同。 |
 | `header_row` | 表头所在行，从 1 开始。例如第一行是合并标题、第二行是列名，填写 `2`。 |
 | `columns` | 从 A 列开始同步的列数。默认 `5` 表示 A:E。 |
+| `row_fill_columns` | 同步行底色的最右列序号。例如 `columns=5`、`row_fill_columns=26` 时，F:Z 跟随本地行底色。省略此项时仅同步 `columns` 范围内的填色。 |
 | `max_rows` | 同步允许的最大行数。程序会在本地或线上超出上限时报错。 |
 
 例如链接 `https://docs.qq.com/sheet/SAMPLE_FILE_ID?tab=TAB123` 对应 `file_id` 为 `SAMPLE_FILE_ID`，`sheet_id` 为 `TAB123`。请先打开目标工作表再复制它的链接。
@@ -77,6 +78,7 @@ xcrun swiftc -O -framework Security keychain_helper.swift -o keychain_helper
 ## 同步范围和运行记录
 
 - 内容及常用字体、填色、对齐、换行、行高、合并和冻结跟随本地文件。合并区域须位于所选范围内。列宽和边框以在线表为准。图片、图表、条件格式、数据验证、共享公式和数组公式不在同步范围。
+- 启用 `row_fill_columns` 后，右侧已有列的底色会随插行、删行和重排行更新。程序保留在线原有的细黑边框，并在首轮导出核对该区域的颜色和边框。若目标单元格有其他边框样式，程序会提示其位置。
 - 同步期间检测到线上内容被编辑会暂停。重新启动的首轮同步以本地文件为准。同步前的在线备份放在 `backups/`。
 - `python3 sync_main.py --status` 查看运行状态。检查报告在 `preflight.json`、`last_sync.json` 和 `native_verification.json`。
 - 运行 `python3 test_engine.py` 可用临时生成的表格和模拟接口离线回归。
