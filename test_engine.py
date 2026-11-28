@@ -178,7 +178,7 @@ def same(model, client):
             assert content(value) == content(client.cells.get(key)), label(key)
 
 def run():
-    from native_verify import border_differences, compare_models, verify
+    from native_verify import border_differences, borders, compare_models, verify
     from token_keychain import account_for
     line = ("thin", ("rgb","000000"))
     both = {(0,0):[("right",)+line], (0,1):[("left",)+line]}
@@ -222,7 +222,13 @@ def run():
         client.row_fills[(3, 6)] = "FF0000"
         engine.online_row_fills = dict(client.row_fills)
         original_right_borders = dict(client.right_borders)
-        result = engine.apply(model, force=True)
+        stored_borders = borders(engine.backup, model.rows, model.fill_columns, config["target_sheet"])
+        # The cells above and below carry the horizontal lines for F3.
+        stored_borders[(2, 5)] = [("left",) + line, ("right",) + line]
+        client.right_borders[(2, 5)] = stored_borders[(2, 5)]
+        assert border_differences(original_right_borders, client.right_borders) == ([], [])
+        with patch("native_verify.borders", return_value=stored_borders):
+            result = engine.apply(model, force=True)
         assert result["text_verified"] and result["values_submitted"] == model.nonempty
         assert result["row_fill_cells"] == 2
         assert client.row_fills == model.row_fills

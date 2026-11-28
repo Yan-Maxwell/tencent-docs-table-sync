@@ -63,19 +63,26 @@ def borders(path, rows, columns, sheet_name):
             result[(r,c)] = sorted(parts)
     return result
 
+def grid_edges(row, col):
+    return {"top": ("h", row, col), "left": ("v", row, col),
+            "bottom": ("h", row + 1, col), "right": ("v", row, col + 1)}
+
+
+def border_edges(cells):
+    result, owners = {}, {}
+    for (r, c), sides in cells.items():
+        positions = grid_edges(r, c)
+        for side, style, color in sides:
+            key = positions.get(side, ("cell", r, c, side))
+            result.setdefault(key, set()).add((style, color))
+            owners.setdefault(key, set()).add((r, c))
+    return result, owners
+
+
 def border_differences(before, after):
     """同一条共享边可由任一相邻单元格保存，按网格线比较。"""
-    def edges(cells):
-        result, owners = {}, {}
-        for (r, c), sides in cells.items():
-            for side, style, color in sides:
-                key = {"top":("h",r,c), "bottom":("h",r+1,c),
-                       "left":("v",r,c), "right":("v",r,c+1)}.get(side,("cell",r,c,side))
-                result.setdefault(key,set()).add((style,color))
-                owners.setdefault(key,set()).add((r,c))
-        return result, owners
-    left, left_owners = edges(before)
-    right, right_owners = edges(after)
+    left, left_owners = border_edges(before)
+    right, right_owners = border_edges(after)
     cells, differences = set(), []
     for edge in sorted(set(left) | set(right)):
         a, b = left.get(edge,set()), right.get(edge,set())

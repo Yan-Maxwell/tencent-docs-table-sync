@@ -186,22 +186,31 @@ class Engine:
         self.operation(script, "TABLE_SYNC_WRAP_OK")
 
     def plan_row_fills(self, model):
-        from native_verify import borders
+        from native_verify import border_edges, borders, grid_edges
 
-        columns = min(model.fill_columns, int(self.sheet.get("col_count") or model.columns))
+        grid_columns = int(self.sheet.get("col_count") or model.columns)
+        columns = min(model.fill_columns, grid_columns)
         rows = max(model.rows, self.extent)
         expected = {key: color for key, color in model.row_fills.items()
                     if key[0] < model.rows and key[1] < columns}
         changes = fill_changes(self.online_row_fills, expected, rows, columns)
         if not changes:
             return changes, []
-        original_borders = borders(self.backup, rows, columns, self.config["target_sheet"])
+        border_rows = rows + (int(self.sheet.get("row_count") or rows) > rows)
+        original_borders = borders(self.backup, border_rows, min(columns + 1, grid_columns),
+                                   self.config["target_sheet"])
+        visible, _ = border_edges(original_borders)
+        thin_black = {("thin", ("rgb", "000000"))}
         styles = {}
         for key, color in changes.items():
+            positions = grid_edges(*key)
             sides = original_borders[key]
-            if sides and sides != THIN_BLACK_BORDER:
+            # A neighbor may own either side of a shared line. Use what
+            # was visible to decide whether this cell had a full grid.
+            full_grid = all(visible.get(edge) == thin_black for edge in positions.values())
+            if sides and (not full_grid or any(side not in positions for side, _, _ in sides)):
                 raise ProbeError("右侧填色涉及尚不支持自动保留的边框：" + label(key))
-            styles[key] = {"color": "#" + color, "thin_border": bool(sides)}
+            styles[key] = {"color": "#" + color, "thin_border": full_grid}
         return changes, style_rectangles(styles)
 
     def apply_row_fills(self, changes, rectangles):
